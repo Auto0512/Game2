@@ -1,0 +1,318 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Side-Runner 1-1風（オリジナル）</title>
+<style>
+  html,body{height:100%;margin:0;background:#1b1f2a;color:#eee;font-family:system-ui,sans-serif}
+  #wrap{display:flex;flex-direction:column;align-items:center;gap:8px}
+  #hud{display:flex;gap:16px;margin-top:8px;font-weight:700}
+  canvas{background:linear-gradient(#7ec8ff,#cfefff 60%, #79b15c 60%, #79b15c 61%, #6aa24e 61%);}
+  .pill{padding:6px 10px;border:1px solid #2a2f38;border-radius:999px;background:#151a23cc}
+  .bar{display:flex;gap:8px;align-items:center}
+  .btn{cursor:pointer}
+</style>
+</head>
+<body>
+<div id="wrap">
+  <div id="hud">
+    <div id="score" class="pill">COINS: 0</div>
+    <div id="state" class="pill">READY</div>
+    <div class="pill">← → で移動 / Z or Spaceでジャンプ / Rでやり直し</div>
+  </div>
+  <canvas id="cv" width="960" height="540"></canvas>
+</div>
+<script>
+(() => {
+  // ====== 基本セットアップ ======
+  const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+  const TILE = 32;           // タイルサイズ
+  const GRAV = 0.6;          // 重力
+  const MOVE = 0.55;         // 横移動加速度
+  const MAXV = 4.2;          // 最高速度
+  const JUMP = -11.2;        // ジャンプ初速
+  const FRICTION = 0.85;
+
+  const solid = t => t===1 || t===2 || t===4 || t===5 || t===6; // 当たり判定あり
+  // 0:空, 1:地面, 2:ブロック, 3:?ブロック(未使用), 4:土管, 5:旗台階段, 6:?ブロック(使い切り), 7:旗, 8:ポール
+  // 簡易 1-1 風マップ（高さ 17 行、横 約140 タイル）
+  const H = 17;
+  const W = 140;
+  // まず空で満たす
+  let map = Array.from({length:H}, _=>Array(W).fill(0));
+
+  // 地面を敷く
+  for (let x=0;x<W;x++){
+    for (let y=H-3;y<H;y++) map[y][x]=1;
+  }
+  // 開始付近のブロック群
+  // 高さは上から0始まり。地面は H-3, プレイヤ地上は H-4 相当。
+  const put = (x,y,t)=>{ if (x>=0&&x<W&&y>=0&&y<H) map[y][x]=t; };
+  // 段差とブロック
+  put(12,H-7,2); put(13,H-7,3); put(14,H-7,2); put(15,H-7,3); put(16,H-7,2);
+  put(13,H-11,3); // 高い?ブロック
+  // 土管（高さ3）
+  for(let y=H-6;y<H-3;y++){ put(28,y,4); put(29,y,4); }
+  // 中盤ブロック群
+  for (let x=40;x<=44;x++) put(x,H-7,2);
+  put(42,H-11,3);
+  // 階段（終盤）
+  const stairX=110;
+  for(let i=0;i<6;i++){
+    for(let y=0;y<=i;y++) put(stairX+i, H-4-y, 5);
+  }
+  // 旗ポール & ゴール床
+  const flagX = 122;
+  for (let y=H-10; y<H-3; y++) put(flagX, y, 8); // ポール
+  put(flagX-1, H-10, 7); // 旗（当たり判定なし）
+  for(let x=flagX-2;x<=flagX+4;x++) put(x, H-3, 1);
+
+  // ?ブロックの場所を収集（コイン生成用）
+  const isQ = (x,y)=> map[y]?.[x]===3;
+
+  // ====== プレイヤ・敵 ======
+  const hero = {x: 3*TILE, y: (H-6)*TILE, vx:0, vy:0, w:22, h:28, onGround:false, alive:true, won:false};
+  const enemies = [];
+  function addGoomba(tx,ty){ // タイル座標指定
+    enemies.push({x:tx*TILE, y:(ty*TILE)-18, vx:-0.8, w:26, h:20, alive:true});
+  }
+  addGoomba(22, (H-3)); addGoomba(46,(H-3)); addGoomba(60,(H-3));
+  addGoomba(95,(H-3)); addGoomba(108,(H-3));
+
+  let coins = 0;
+  const scoreEl = document.getElementById('score');
+  const stateEl = document.getElementById('state');
+
+  // ====== 入力 ======
+  const keys = new Set();
+  onkeydown=e=>{ if(['ArrowLeft','ArrowRight','KeyZ','Space','KeyR'].includes(e.code)) e.preventDefault();
+    keys.add(e.code);
+    if(e.code==='KeyR') reset();
+  };
+  onkeyup=e=>keys.delete(e.code);
+
+  // ====== タイルアクセス ======
+  function tAt(px,py){
+    const tx = Math.floor(px/TILE), ty = Math.floor(py/TILE);
+    return map[ty]?.[tx] ?? 0;
+  }
+  function setTile(tx,ty,t){
+    if(ty>=0&&ty<H&&tx>=0&&tx<W) map[ty][tx]=t;
+  }
+
+  // ====== 衝突（AABB×タイル） ======
+  function moveEntity(o){
+    // 横移動
+    o.x += o.vx;
+    if (o.vx>0){ // 右
+      if (isSolidRect(o.x+o.w, o.y, 1, o.h)){ // 右辺が衝突
+        o.x = Math.floor((o.x+o.w)/TILE)*TILE - o.w - 0.01;
+        o.vx = 0;
+      }
+    } else if (o.vx<0){ // 左
+      if (isSolidRect(o.x, o.y, 1, o.h)){
+        o.x = Math.floor(o.x/TILE+0.0001)*TILE + 0.01;
+        o.vx = 0;
+      }
+    }
+    // 縦移動
+    o.y += o.vy;
+    if (o.vy>0){ // 下
+      if (isSolidRect(o.x, o.y+o.h, o.w, 1)){
+        o.y = Math.floor((o.y+o.h)/TILE)*TILE - o.h - 0.01;
+        o.vy = 0; o.onGround = true;
+      } else o.onGround=false;
+    } else if (o.vy<0){ // 上
+      // 天井衝突 ＆ ?ブロック処理
+      if (isSolidRect(o.x, o.y, o.w, 1, true)){ // special: hit from below
+        o.y = Math.floor(o.y/TILE+0.0001)*TILE + 0.01;
+        o.vy = 0;
+      }
+    }
+  }
+  function isSolidRect(px,py,w,h,headbutt=false){
+    // 点列を少数ステップで走査（端だけ見る簡易版）
+    const x0 = Math.floor(px/TILE), x1 = Math.floor((px+w-1)/TILE);
+    const y0 = Math.floor(py/TILE), y1 = Math.floor((py+h-1)/TILE);
+    for(let ty=y0; ty<=y1; ty++){
+      for(let tx=x0; tx<=x1; tx++){
+        const t = map[ty]?.[tx] ?? 0;
+        if (t===3 && headbutt){ // ?ブロック叩き
+          setTile(tx,ty,6); coins++; scoreEl.textContent = 'COINS: ' + coins;
+          // 叩いた感（瞬間的に上にずらす描画用に揺らす、実装簡略化で当たりはそのまま）
+        }
+        if (solid(t)) return true;
+      }
+    }
+    return false;
+  }
+
+  // ====== ループ ======
+  let camX = 0, over=false;
+  function step(){
+    // 入力
+    const left = keys.has('ArrowLeft');
+    const right= keys.has('ArrowRight');
+    const jump = keys.has('KeyZ') || keys.has('Space');
+
+    if (!over){
+      // 横操作
+      if (left)  hero.vx = Math.max(hero.vx-MOVE, -MAXV);
+      if (right) hero.vx = Math.min(hero.vx+MOVE,  MAXV);
+      if (!(left||right)) hero.vx *= FRICTION;
+
+      // ジャンプ
+      if (jump && hero.onGround){ hero.vy = JUMP; hero.onGround=false; }
+
+      // 重力
+      hero.vy += GRAV; if (hero.vy > 14) hero.vy = 14;
+
+      // 移動＆衝突
+      moveEntity(hero);
+
+      // カメラ更新（左には戻らない）
+      camX = Math.max(0, Math.min(hero.x - cv.width/2 + hero.w/2, (W*TILE)-cv.width));
+      // 旗到達
+      const polePx = flagX*TILE;
+      if (hero.x+hero.w > polePx-4){
+        over = true; hero.won = true; stateEl.textContent='GOAL!'; hero.vx=0; hero.vy=0;
+      }
+
+      // 敵更新
+      for (const e of enemies){
+        if (!e.alive) continue;
+        // 横移動 & 壁で反転
+        e.vx += (e.vx>0?0.02:-0.02); // ほんの少し慣性
+        e.vx = Math.sign(e.vx)*0.9;
+        e.y += 2; // 簡易重力
+        // タイル衝突（足場）
+        // 足元
+        if (isSolidRect(e.x, e.y+e.h, e.w, 2)) {
+          e.y = Math.floor((e.y+e.h)/TILE)*TILE - e.h - 0.01;
+        }
+        // 壁
+        e.x += e.vx;
+        if (e.vx>0 && isSolidRect(e.x+e.w, e.y, 1, e.h)){ e.x -= 2; e.vx*=-1; }
+        if (e.vx<0 && isSolidRect(e.x, e.y, 1, e.h)){ e.x += 2; e.vx*=-1; }
+
+        // 画面外は無視
+        if (e.x < camX-200 || e.x > camX+cv.width+200) continue;
+
+        // ヒーローとの当たり
+        if (rectHit(hero,e)){
+          if (hero.vy>2 && hero.y+hero.h <= e.y+12){ // 上から踏む
+            e.alive=false; hero.vy = -8;
+          } else { // ダメージ
+            death();
+          }
+        }
+      }
+    }
+
+    draw();
+    requestAnimationFrame(step);
+  }
+
+  function death(){
+    if (over) return;
+    over=true; hero.alive=false; stateEl.textContent='MISS! Rで再開';
+    // 軽いノックバック表現
+    hero.vx = -2; hero.vy = -6;
+  }
+
+  function rectHit(a,b){
+    return a.x < b.x+b.w && a.x+a.w > b.x && a.y < b.y+b.h && a.y+a.h > b.y;
+  }
+
+  // ====== 描画 ======
+  function draw(){
+    // 背景（地平線はCSSのグラデ）
+    ctx.clearRect(0,0,cv.width,cv.height);
+
+    // タイル描画（画面内のみ）
+    const tx0 = Math.floor(camX/TILE)-1, tx1 = Math.floor((camX+cv.width)/TILE)+1;
+    for (let ty=0; ty<H; ty++){
+      for (let tx=Math.max(0,tx0); tx<=Math.min(W-1,tx1); tx++){
+        const t = map[ty][tx];
+        if (t===0) continue;
+        const x = tx*TILE - camX, y = ty*TILE;
+        switch (t){
+          case 1: // 地面
+            ctx.fillStyle = '#8b5a2b'; ctx.fillRect(x,y,TILE,TILE);
+            ctx.fillStyle = '#6f4520'; ctx.fillRect(x+2,y+18,TILE-4,12);
+            break;
+          case 2: // ブロック
+            ctx.fillStyle='#b0703c'; ctx.fillRect(x,y,TILE,TILE);
+            ctx.strokeStyle='#d38b52'; ctx.strokeRect(x+2,y+2,TILE-4,TILE-4);
+            break;
+          case 3: // ?ブロック
+            ctx.fillStyle='#d9a441'; ctx.fillRect(x,y,TILE,TILE);
+            ctx.fillStyle='#cs'; // no-op
+            ctx.strokeStyle='#fff'; ctx.strokeRect(x+2,y+2,TILE-4,TILE-4);
+            ctx.fillStyle='#603a00'; ctx.font='bold 20px monospace';
+            ctx.fillText('?', x+9, y+22);
+            break;
+          case 6: // 使い切り
+            ctx.fillStyle='#9b8c6a'; ctx.fillRect(x,y,TILE,TILE);
+            ctx.strokeStyle='#bdb39a'; ctx.strokeRect(x+2,y+2,TILE-4,TILE-4);
+            break;
+          case 4: // 土管
+            ctx.fillStyle='#2aa34a'; ctx.fillRect(x,y,TILE,TILE);
+            ctx.fillStyle='#1e7d38'; ctx.fillRect(x,y,TILE,6);
+            break;
+          case 5: // 階段
+            ctx.fillStyle='#b0703c'; ctx.fillRect(x,y,TILE,TILE);
+            break;
+          case 7: // 旗
+            ctx.fillStyle='#ffffff'; ctx.beginPath(); ctx.moveTo(x+4,y+6); ctx.lineTo(x+22,y+12); ctx.lineTo(x+4,y+18); ctx.closePath(); ctx.fill();
+            break;
+          case 8: // ポール
+            ctx.fillStyle='#eaeaea'; ctx.fillRect(x+14,y,4,TILE);
+            break;
+        }
+      }
+    }
+
+    // 敵
+    for (const e of enemies){
+      if (!e.alive) continue;
+      const x = e.x - camX, y = e.y;
+      if (x<-40||x>cv.width+40) continue;
+      ctx.fillStyle='#b44a3a'; ctx.fillRect(x, y, e.w, e.h);
+      ctx.fillStyle='#000'; ctx.fillRect(x+6,y+6,4,4); ctx.fillRect(x+e.w-10,y+6,4,4);
+    }
+
+    // ヒーロー
+    const hx = hero.x - camX, hy = hero.y;
+    ctx.fillStyle = hero.alive ? '#ffcc33' : '#888';
+    ctx.fillRect(hx, hy, hero.w, hero.h);
+    // 目
+    ctx.fillStyle='#000'; ctx.fillRect(hx+5,hy+6,4,4);
+
+    // ステート
+    if (!hero.alive && !hero.won){
+      ctx.fillStyle='#00000099'; ctx.fillRect(0,0,cv.width,cv.height);
+      ctx.fillStyle='#fff'; ctx.font='bold 32px system-ui'; ctx.fillText('MISS!  Rで再開', cv.width/2-150, cv.height/2);
+    }
+    if (hero.won){
+      ctx.fillStyle='#00000066'; ctx.fillRect(0,0,cv.width,cv.height);
+      ctx.fillStyle='#fff'; ctx.font='bold 32px system-ui'; ctx.fillText('GOAL! おめでとう！', cv.width/2-150, cv.height/2);
+    }
+  }
+
+  function reset(){
+    // ヒーローと敵だけ初期化（マップは維持）
+    hero.x = 3*TILE; hero.y = (H-6)*TILE; hero.vx=0; hero.vy=0; hero.onGround=false; hero.alive=true; hero.won=false;
+    enemies.length=0;
+    addGoomba(22,(H-3)); addGoomba(46,(H-3)); addGoomba(60,(H-3)); addGoomba(95,(H-3)); addGoomba(108,(H-3));
+    stateEl.textContent='READY';
+    over=false;
+  }
+
+  // 初期化
+  draw(); requestAnimationFrame(step);
+})();
+</script>
+</body>
+</html>
